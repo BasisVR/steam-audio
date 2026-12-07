@@ -26,6 +26,7 @@ using UnityEngine.Jobs;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Burst;
+using Unity.Profiling;
 #if UNITY_EDITOR
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -93,12 +94,13 @@ namespace SteamAudio
         private int mSourceCapacity;
         private int mListenerCapacity;
 
-        RaycastHit[] mRayHits = new RaycastHit[1];
         IntPtr mMaterialBuffer = IntPtr.Zero;
         Thread mSimulationThread = null;
         EventWaitHandle mSimulationThreadWaitHandle = null;
+        EventWaitHandle mSimulationDoneHandle = null;
         bool mStopSimulationThread = false;
         bool mSimulationCompleted = false;
+        bool mReflInFlight = false;
 
         // Direct simulation (occlusion ray casting) runs on its own worker, one
         // frame behind the main thread. See ApplyInstance for the pipeline.
@@ -121,19 +123,79 @@ namespace SteamAudio
         // (1 = every frame; 2 ≈ 45 Hz at 90 fps). Sim-defined occlusion/attenuation
         // are smoothed in the DSP, so a few-frame push cadence is inaudible.
         public static int DirectParamPushInterval = 2;
+        public static int DirectParamPushIntervalFar = 6;
+        public static float DirectParamPushFarDistance = 15.0f;
 
         IntPtr[] mSnapHandles = null;
         SimulationInputs[] mSnapInputs = null;
         SteamAudioSource[] mSnapSources = null;
+        bool[] mSnapFar = null;
         DirectEffectParams[] mDirectOutBuf = null;
         int mSnapCount = 0;
         long mDirectFrameCounter = 0;
+
+        // Reflections/pathing worker snapshot: same shape as the direct pipeline's
+        // mSnap*/mDirectOutBuf above. Filled by the sliced input-staging loop below
+        // (never a native call there), consumed by RunSimulationInternal on
+        // mSimulationThread (SetInputs -> Run -> GetOutputs), then drained by the
+        // sliced output loop via SteamAudioSource.ApplyReflectionsOutputs. Indices
+        // are NOT compacted — they line up 1:1 with mSources[i] at stage time, with
+        // a null/Zero entry where a source was missing or not yet initialized.
+        IntPtr[] mReflSnapHandles = null;
+        SimulationInputs[] mReflSnapInputs = null;
+        SteamAudioSource[] mReflSnapSources = null;
+        SimulationOutputs[] mReflOutBuf = null;
+        int mReflSnapCount = 0;
+
+        // Persistent per-source config cache, dense and index-aligned with mSources
+        // (0..CurrentArraySource, no holes — swap-remove keeps it that way). Written
+        // rarely, by SteamAudioSource.RebuildCache via WriteSourceCore, keyed by each
+        // source's own ManagerSlot. AddSource/RemoveSource/RepairTransformArrayDesync
+        // all reindex sources and must keep these two arrays and every live source's
+        // ManagerSlot in lockstep whenever they do. mSourceHandleCache doubles as the
+        // per-slot "is this source actually usable" sentinel (IntPtr.Zero = skip),
+        // same convention as mSnapHandles/mReflSnapHandles.
+        NativeArray<SimulationInputsCore> mSourceCoreCache;
+        NativeArray<IntPtr> mSourceHandleCache;
+        NativeArray<bool> mSourceFarCache;
+        int mSourceCoreCapacity = 0;
         bool mShuttingDown = false;
         static readonly Queue<Source> sPendingSourceRelease = new Queue<Source>();
 
         float mSimulationUpdateTimeElapsed = 0.0f;
         bool mSceneCommitRequired = false;
+        // Simulator membership (source/probe add-remove) or scene identity changed
+        // since the last iplSimulatorCommit. Starts true so the first Apply commits.
+        bool mSimulatorCommitRequired = true;
         Camera mMainCamera;
+
+        // Sliced reflections cadence: outputs of the previous run drain a slice per
+        // frame (-1 = drained), then reflections inputs stage a slice per frame; the
+        // thread is kicked only when a cadence tick is pending AND a full pass is
+        // staged. See the reflections block in ApplyInstance.
+        int mReflOutputCursor = -1;
+        int mReflInputCursor = 0;
+        bool mReflInputsStaged = false;
+        bool mReflKickPending = false;
+
+        static int ReflectionsSliceBudget(int count, float interval)
+        {
+            if (count <= 0) return 1;
+            float dt = Time.deltaTime;
+            if (dt <= 0f) return count;
+            int frames = (int)(interval / dt);
+            if (frames < 1) frames = 1;
+            int slice = (count + frames - 1) / frames;
+            return slice < 4 ? 4 : slice;
+        }
+
+        static readonly ProfilerMarker sMarkerSkipBusy = new ProfilerMarker("SteamAudio.Apply.SkipWorkerBusy");
+        static readonly ProfilerMarker sMarkerReap = new ProfilerMarker("SteamAudio.Apply.Reap");
+        static readonly ProfilerMarker sMarkerApplyOutputs = new ProfilerMarker("SteamAudio.Apply.ApplyOutputs");
+        static readonly ProfilerMarker sMarkerCommit = new ProfilerMarker("SteamAudio.Apply.Commit");
+        static readonly ProfilerMarker sMarkerGatherComplete = new ProfilerMarker("SteamAudio.Apply.GatherComplete");
+        static readonly ProfilerMarker sMarkerSnapshot = new ProfilerMarker("SteamAudio.Apply.BuildSnapshot");
+        static readonly ProfilerMarker sMarkerReflections = new ProfilerMarker("SteamAudio.Apply.Reflections");
 
         public static SteamAudioManager Singleton = null;
 
@@ -290,16 +352,18 @@ namespace SteamAudio
 
         public static PerspectiveCorrection GetPerspectiveCorrection()
         {
-            if (!SteamAudioSettings.Singleton.perspectiveCorrection)
+            var settings = SteamAudioSettings.Singleton;
+            if (!settings.perspectiveCorrection)
                 return default;
 
             var mainCamera = Singleton.GetMainCamera();
             PerspectiveCorrection correction = default;
-            if (mainCamera != null && mainCamera.aspect > .0f)
+            float aspect = mainCamera != null ? mainCamera.aspect : 0f;
+            if (aspect > .0f)
             {
-                correction.enabled = SteamAudioSettings.Singleton.perspectiveCorrection ? Bool.True : Bool.False;
-                correction.xfactor = 1.0f * SteamAudioSettings.Singleton.perspectiveCorrectionFactor;
-                correction.yfactor = correction.xfactor / mainCamera.aspect;
+                correction.enabled = Bool.True;
+                correction.xfactor = 1.0f * settings.perspectiveCorrectionFactor;
+                correction.yfactor = correction.xfactor / aspect;
 
                 // Camera space matches OpenGL convention. No need to transform matrix to ConvertTransform.
                 correction.transform = Common.TransformMatrix(mainCamera.projectionMatrix * mainCamera.worldToCameraMatrix);
@@ -373,6 +437,7 @@ namespace SteamAudio
 #if STEAMAUDIO_ENABLED
             EnsureTransformArraysCreated();
             EnsureSourceCapacity(CurrentArraySource);
+            EnsureSourceCoreCapacity(CurrentArraySource);
             EnsureListenerCapacity(CurrentArrayListener);
 #endif
             mContext = new Context();
@@ -514,6 +579,8 @@ namespace SteamAudio
                 mSimulator = new Simulator(mContext, simulationSettings);
 
                 mSimulationThreadWaitHandle = new EventWaitHandle(false, EventResetMode.AutoReset);
+                mSimulationDoneHandle = new EventWaitHandle(false, EventResetMode.AutoReset);
+                mReflInFlight = false;
 
                 mSimulationThread = new Thread(RunSimulation);
                 mSimulationThread.Start();
@@ -543,6 +610,8 @@ namespace SteamAudio
         // This method is called at app shutdown.
         void OnApplicationQuit()
         {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            SceneManager.sceneUnloaded -= OnSceneUnloaded;
             ShutDown();
         }
 
@@ -591,6 +660,17 @@ namespace SteamAudio
         {
             Singleton.mSceneCommitRequired = true;
         }
+
+        // Call when simulator membership changes (source or probe batch added/removed),
+        // so the next Apply runs iplSimulatorCommit. Source.AddToSimulator and friends
+        // call this themselves; scene-content changes go through ScheduleCommitScene.
+        public static void NotifySimulatorDirty()
+        {
+            if (Singleton != null)
+            {
+                Singleton.mSimulatorCommitRequired = true;
+            }
+        }
 #if BASIS_FRAMEWORK_EXISTS
         public static void Schedule()
         {
@@ -622,12 +702,40 @@ namespace SteamAudio
 #if STEAMAUDIO_ENABLED
         private void ScheduleInstance()
         {
+            // A throw between Schedule and Apply (LateUpdateBody swallows) can leave last
+            // frame's gather in flight; join it before the capacity ensures below dispose
+            // the pose buffers it writes. No-op on healthy frames.
+            combined.Complete();
+
             // Drain deferred SteamAudioSource inits (frame-budgeted).
             SteamAudioSource.ProcessPendingInits();
 
+            // Camera matrices are read here, before any transform-writing job is dispatched.
+            // At Apply's call site the jiggle pose jobs are in flight, and a main-thread
+            // camera/Transform read there would stall on their safety handles.
+            mCachedPerspectiveCorrection = GetPerspectiveCorrection();
+
+            // The listener is only ever in the gather TAA when its SteamAudioListener runs
+            // reverb (AddListener is gated on applyReverb); with reverb off the Apply-side
+            // fallback read was a main-thread Transform touch landing after the jiggle pose
+            // dispatch, and stalled on its safety handles. Read it here instead, in the same
+            // job-free window as the camera matrices above.
+            mCachedListenerPoseValid = false;
+            if (mListener != null)
+            {
+                mListener.GetPositionAndRotation(out var cachedListenerPos, out var cachedListenerRot);
+                mCachedListenerPose.origin = Common.ConvertVector(cachedListenerPos);
+                mCachedListenerPose.ahead = Common.ConvertVector(cachedListenerRot * UnityEngine.Vector3.forward);
+                mCachedListenerPose.up = Common.ConvertVector(cachedListenerRot * UnityEngine.Vector3.up);
+                mCachedListenerPose.right = Common.ConvertVector(cachedListenerRot * UnityEngine.Vector3.right);
+                mCachedListenerPoseValid = true;
+            }
+
             // --- Gather transforms via jobs ---
             EnsureTransformArraysCreated();
+            RepairTransformArrayDesync();
             EnsureSourceCapacity(CurrentArraySource);
+            EnsureSourceCoreCapacity(CurrentArraySource);
             EnsureListenerCapacity(CurrentArrayListener);
 
             JobHandle sourcesHandle = default;
@@ -639,7 +747,29 @@ namespace SteamAudio
                 {
                     PoseData = mSourceGathers,
                 };
-                sourcesHandle = job.Schedule(mSourceTransforms);
+                sourcesHandle = job.ScheduleReadOnly(mSourceTransforms, 16);
+
+                // Scheduled here, not in ApplyInstance, so it runs the length of the
+                // whole Schedule→Apply window — everything else this frame does —
+                // instead of just however long the dirty-check pass in ApplyInstance
+                // takes. Depends only on the source gather: mCachedListenerPose above
+                // is already this frame's listener read, taken before any job touched
+                // a Transform, so there is nothing else to wait on. Completed in
+                // ApplyInstance right before the unpack loop needs mSourceFarCache;
+                // every early-return path that completes `combined` completes this
+                // too (CompletePendingGathers, and the direct calls in ApplyInstance),
+                // so it can never be left in flight across a frame boundary.
+                if (UseThreadedDirectPipeline)
+                {
+                    mFarDistanceHandle = new BuildFarDistanceJob
+                    {
+                        Poses = mSourceGathers,
+                        Handles = mSourceHandleCache,
+                        OutFar = mSourceFarCache,
+                        ListenerOrigin = mCachedListenerPoseValid ? mCachedListenerPose.origin : default,
+                        FarDistanceSq = DirectParamPushFarDistance * DirectParamPushFarDistance,
+                    }.Schedule(CurrentArraySource, 32, sourcesHandle);
+                }
             }
 
             if (CurrentArrayListener > 0 && mListenerTransforms.isCreated)
@@ -648,82 +778,156 @@ namespace SteamAudio
                 {
                     PoseData = mListenerGathers,
                 };
-                listenersHandle = job.Schedule(mListenerTransforms);
+                listenersHandle = job.ScheduleReadOnly(mListenerTransforms, 4);
+                mListenerGatherCount = CurrentArrayListener;
+            }
+            else
+            {
+                mListenerGatherCount = 0;
             }
             combined = JobHandle.CombineDependencies(sourcesHandle, listenersHandle);
         }
-        public JobHandle combined;
+        [NonSerialized] public JobHandle combined;
+        // Far-distance cadence job (see ScheduleInstance): scheduled well before
+        // ApplyInstance needs it so it overlaps the whole frame, not completed with
+        // `combined` above — completing it early would throw away that overlap.
+        JobHandle mFarDistanceHandle;
+        PerspectiveCorrection mCachedPerspectiveCorrection;
+        GatheredData mCachedListenerPose;
+        bool mCachedListenerPoseValid;
+        int mListenerGatherCount;
         private void ApplyInstance()
         {
             if (mAudioEngineState == null)
+            {
+                // Schedule() ran regardless of engine state — never leave its
+                // gather job (or the far-distance job, also scheduled there) in
+                // flight across the frame boundary.
+                combined.Complete();
+                mFarDistanceHandle.Complete();
                 return;
+            }
 
             SteamAudioSettings settings = SteamAudioSettings.Singleton;
             SteamAudioListener steamAudioListener = SteamAudioManager.GetSteamAudioListener();
 
             mAudioEngineState.SetHRTFDisabled(settings.hrtfDisabled);
-            var perspectiveCorrection = GetPerspectiveCorrection();
+            var perspectiveCorrection = mCachedPerspectiveCorrection;
             mAudioEngineState.SetPerspectiveCorrection(perspectiveCorrection);
             mAudioEngineState.SetHRTF(CurrentHRTF.Get());
 
             if (mCurrentScene == null || mSimulator == null)
+            {
+                combined.Complete();
+                mFarDistanceHandle.Complete();
                 return;
+            }
+
+            // Keep the reflections cadence clock ticking even on frames that skip
+            // the direct cycle below, so the interval cannot stretch under load.
+            mSimulationUpdateTimeElapsed += Time.deltaTime;
 
             // Reap the direct simulation the worker ran against last frame's
-            // inputs. Blocking here instead of right after RunDirect lets the
-            // ~11ms of occlusion ray casting overlap the rest of the main-thread
+            // inputs. Deferring the reap to here instead of right after RunDirect
+            // lets the occlusion ray casting overlap the rest of the main-thread
             // frame; one-frame-stale occlusion/attenuation is inaudible.
+            //
+            // Never block on it: with enough sources the worker's cycle outlasts a
+            // frame, and a plain WaitOne turns that whole overrun into main-thread
+            // stall. If it is still running, skip this frame's direct cycle — the
+            // worker still owns the snapshot buffers and any deferred source
+            // handles, so nothing below is safe to touch. Outputs land a frame
+            // later and the sim self-paces to what the worker can sustain.
+
+            // Clear the reflections in-flight flag only on the worker's own done
+            // signal. Thread.ThreadState is not a synchronisation primitive: after
+            // mSimulationThreadWaitHandle.Set() the worker is signalled but not yet
+            // scheduled, so it still reads WaitSleepJoin while a run is starting.
+            if (mReflInFlight && mSimulationDoneHandle != null && mSimulationDoneHandle.WaitOne(0))
+                mReflInFlight = false;
+
             bool reapNow = mDirectInFlight;
             if (mDirectInFlight)
             {
-                mDirectDoneHandle.WaitOne();
+                bool workerDone;
+                using (sMarkerReap.Auto())
+                {
+                    workerDone = mDirectDoneHandle.WaitOne(0);
+                }
+                if (!workerDone)
+                {
+                    using (sMarkerSkipBusy.Auto())
+                    {
+                        // The pose gather must still be joined — left in flight it
+                        // would stall the next main-thread Transform access on its
+                        // safety handle instead. Same for the far-distance job: the
+                        // worker-busy skip means the snapshot build (its consumer)
+                        // never runs this frame, so nothing else will complete it.
+                        combined.Complete();
+                        mFarDistanceHandle.Complete();
+                    }
+                    return;
+                }
                 mDirectInFlight = false;
             }
 
-            // Worker is idle now, so any native source handle it referenced this
-            // cycle is safe to free (release is deferred from SteamAudioSource.OnDestroy).
+            // The direct worker is idle here; the reflections worker holds the same
+            // native handles in mReflSnapHandles, so the drain blocks on it too.
             DrainPendingSourceReleases();
 
             if (reapNow)
             {
-                if (UseThreadedDirectPipeline)
+                using (sMarkerApplyOutputs.Auto())
                 {
-                    long frame = mDirectFrameCounter;
-                    int interval = DirectParamPushInterval < 1 ? 1 : DirectParamPushInterval;
-                    for (int i = 0; i < mSnapCount; i++)
+                    if (UseThreadedDirectPipeline)
                     {
-                        SteamAudioSource src = mSnapSources[i];
-                        if (src == null) continue;
+                        long frame = mDirectFrameCounter;
+                        int interval = DirectParamPushInterval < 1 ? 1 : DirectParamPushInterval;
+                        int farInterval = DirectParamPushIntervalFar < interval ? interval : DirectParamPushIntervalFar;
+                        for (int i = 0; i < mSnapCount; i++)
+                        {
+                            int srcInterval = mSnapFar[i] ? farInterval : interval;
+                            if (srcInterval > 1 && ((frame + i) % srcInterval) != 0) continue;
 
-                        bool pushNow = (interval == 1) || (((frame + i) % interval) == 0);
-                        src.ApplyDirectOutputs(in mDirectOutBuf[i], pushNow);
+                            SteamAudioSource src = mSnapSources[i];
+                            if (src == null) continue;
+
+                            src.ApplyDirectOutputs(in mDirectOutBuf[i]);
+                        }
                     }
-                }
-                else
-                {
-                    for (int i = 0; i < CurrentArraySource; i++)
+                    else
                     {
-                        SteamAudioSource src = mSources[i];
-                        if (src == null) continue;
+                        for (int i = 0; i < CurrentArraySource; i++)
+                        {
+                            SteamAudioSource src = mSources[i];
+                            if (src == null) continue;
 
-                        src.ReapDirect();
+                            src.ReapDirect();
+                        }
                     }
                 }
             }
 
-            // Commit only when no run is in flight: the direct worker is idle
-            // (reaped above) and the reflections thread is asleep. Steam Audio
-            // forbids Commit overlapping RunDirect/RunReflections.
-            if (mSimulationThread.ThreadState == ThreadState.WaitSleepJoin)
+            // Commit only when something changed — simulator membership (sources,
+            // probe batches) or scene identity/content — and only when no run is
+            // in flight: the direct worker is idle (reaped above) and the
+            // reflections thread is asleep. Steam Audio forbids Commit overlapping
+            // RunDirect/RunReflections. An unconditional per-frame Commit re-walks
+            // simulator state natively for nothing on the vast majority of frames.
+            if ((mSceneCommitRequired || mSimulatorCommitRequired) && !mReflInFlight)
             {
-                if (mSceneCommitRequired)
+                using (sMarkerCommit.Auto())
                 {
-                    mCurrentScene.Commit();
-                    mSceneCommitRequired = false;
-                }
+                    if (mSceneCommitRequired)
+                    {
+                        mCurrentScene.Commit();
+                        mSceneCommitRequired = false;
+                    }
 
-                mSimulator.SetScene(mCurrentScene);
-                mSimulator.Commit();
+                    mSimulator.SetScene(mCurrentScene);
+                    mSimulator.Commit();
+                    mSimulatorCommitRequired = false;
+                }
             }
 
             // Complete the in-flight GatherPoseJob BEFORE touching mListener's
@@ -732,20 +936,41 @@ namespace SteamAudio
             // on the TAA's safety handle until the job finishes. Reading
             // position/forward/up/right ahead of Complete() was the source of
             // the per-frame Transform.get_position spike.
-            combined.Complete();
+            using (sMarkerGatherComplete.Auto())
+            {
+                combined.Complete();
+            }
 
             var sharedInputs = new SimulationSharedInputs { };
 
-            if (mListener != null)
+            // The listener pose comes from the gather job (completed above) instead of a
+            // managed Transform read: at this point in LateUpdate the jiggle pose jobs are
+            // writing avatar hierarchies, and touching a Transform they cover would stall
+            // the main thread on their safety handles. Values are identical — nothing moves
+            // the camera between the gather and here.
+            bool listenerFromGather = false;
+            if (mListenerComponent != null && mListenerGathers.IsCreated)
             {
-                // One native interop call instead of four (position + 3 basis
-                // vectors). Each property accessor goes through a P/Invoke;
-                // forward/up/right additionally each fetch rotation internally.
-                mListener.GetPositionAndRotation(out var listenerPos, out var listenerRot);
-                sharedInputs.listener.origin = Common.ConvertVector(listenerPos);
-                sharedInputs.listener.ahead = Common.ConvertVector(listenerRot * UnityEngine.Vector3.forward);
-                sharedInputs.listener.up = Common.ConvertVector(listenerRot * UnityEngine.Vector3.up);
-                sharedInputs.listener.right = Common.ConvertVector(listenerRot * UnityEngine.Vector3.right);
+                for (int i = 0; i < mListenerGatherCount; i++)
+                {
+                    if (ReferenceEquals(mListeners[i], mListenerComponent))
+                    {
+                        GatheredData g = mListenerGathers[i];
+                        sharedInputs.listener.origin = g.origin;
+                        sharedInputs.listener.ahead = g.ahead;
+                        sharedInputs.listener.up = g.up;
+                        sharedInputs.listener.right = g.right;
+                        listenerFromGather = true;
+                        break;
+                    }
+                }
+            }
+            if (!listenerFromGather && mCachedListenerPoseValid)
+            {
+                sharedInputs.listener.origin = mCachedListenerPose.origin;
+                sharedInputs.listener.ahead = mCachedListenerPose.ahead;
+                sharedInputs.listener.up = mCachedListenerPose.up;
+                sharedInputs.listener.right = mCachedListenerPose.right;
             }
 
             sharedInputs.numRays = settings.realTimeRays;
@@ -759,6 +984,7 @@ namespace SteamAudio
             mSimulator.SetSharedInputs(SimulationFlags.Direct, sharedInputs);
 
             // --- Direct inputs from cached pose arrays ---
+            sMarkerSnapshot.Begin();
             unsafe
             {
                 if (UseThreadedDirectPipeline)
@@ -769,25 +995,69 @@ namespace SteamAudio
                     mDirectFrameCounter++;
                     int srcCount = CurrentArraySource;
                     EnsureDirectSnapshotCapacity(srcCount);
+                    EnsureSourceCoreCapacity(srcCount);
                     int snap = 0;
                     if (mSourceGathers.IsCreated && srcCount > 0)
                     {
-                        GatheredData* pSrcGathers = (GatheredData*)mSourceGathers.GetUnsafeReadOnlyPtr();
+                        // Refresh whichever sources are actually dirty. Cheap for the
+                        // overwhelming majority — EnsureManagerCacheFresh is one
+                        // inlined bool check; RebuildCache (the real field walk +
+                        // Unity-object touches) only runs for a source whose config
+                        // actually changed since it was last cached. The far-distance
+                        // job (scheduled back in ScheduleInstance, see mFarDistanceHandle)
+                        // has been running in the background for the whole frame up to
+                        // this point, so this loop overlaps it for free too.
                         for (int i = 0; i < srcCount; i++)
                         {
                             SteamAudioSource src = mSources[i];
-                            if (src == null) continue;
+                            if (src == null)
+                            {
+                                mSourceHandleCache[i] = IntPtr.Zero;
+                                continue;
+                            }
+                            src.EnsureManagerCacheFresh(steamAudioListener);
+                        }
 
-                            IntPtr h = src.GetNativeSourceHandle();
+                        // Almost always already done by now — it's had since
+                        // ScheduleInstance, not just the loop above, to finish.
+                        mFarDistanceHandle.Complete();
+
+                        GatheredData* pSrcGathers = (GatheredData*)mSourceGathers.GetUnsafeReadOnlyPtr();
+                        for (int i = 0; i < srcCount; i++)
+                        {
+                            IntPtr h = mSourceHandleCache[i];
                             if (h == IntPtr.Zero) continue;
 
-                            GatheredData pos = pSrcGathers[i];
-                            if (!src.TryBuildInputs(SimulationFlags.Direct, pos.origin, pos.ahead, pos.up, pos.right, steamAudioListener, out SimulationInputs inputs))
-                                continue;
+                            SteamAudioSource src = mSources[i];
 
+                            SimulationInputsCore core = mSourceCoreCache[i];
+                            SimulationInputs inputs = default;
+
+                            GatheredData pos = pSrcGathers[i];
+                            inputs.source.origin = pos.origin;
+                            inputs.source.ahead = pos.ahead;
+                            inputs.source.up = pos.up;
+                            inputs.source.right = pos.right;
+
+                            SteamAudioSource.CopyCoreFields(in core, ref inputs);
+
+                            // Same-value-for-every-source settings, read once here
+                            // instead of once per source (settings is the same
+                            // SteamAudioSettings.Singleton every SteamAudioSource
+                            // points to).
+                            inputs.hybridReverbTransitionTime = settings.hybridReverbTransitionTime;
+                            inputs.hybridReverbOverlapPercent = settings.hybridReverbOverlapPercent * 0.01f;
+                            inputs.visRadius = settings.bakingVisibilityRadius;
+                            inputs.visThreshold = settings.bakingVisibilityThreshold;
+                            inputs.visRange = settings.bakingVisibilityRange;
+                            inputs.pathingOrder = settings.bakingAmbisonicOrder;
+
+                            src.ResolveLiveFields(steamAudioListener, ref inputs);
+
+                            mSnapInputs[snap] = inputs;
                             mSnapSources[snap] = src;
                             mSnapHandles[snap] = h;
-                            mSnapInputs[snap] = inputs;
+                            mSnapFar[snap] = mSourceFarCache[i];
                             snap++;
                         }
                     }
@@ -796,6 +1066,12 @@ namespace SteamAudio
                 }
                 else if (mSourceGathers.IsCreated && CurrentArraySource > 0)
                 {
+                    // Safety net, not the normal path: UseThreadedDirectPipeline is
+                    // checked again at schedule time, so this only fires if the flag
+                    // was flipped off between ScheduleInstance and here — otherwise
+                    // mFarDistanceHandle is already default and this is a no-op.
+                    mFarDistanceHandle.Complete();
+
                     GatheredData* pSrcGathers = (GatheredData*)mSourceGathers.GetUnsafeReadOnlyPtr();
                     for (int i = 0; i < CurrentArraySource; i++)
                     {
@@ -821,84 +1097,170 @@ namespace SteamAudio
                 }
             }
 
+            sMarkerSnapshot.End();
+
             // RunDirect for these inputs is deferred to the worker (signaled at
             // the end of this method) and reaped at the top of next frame. The
             // direct UpdateOutputs/ForceUpdate that used to follow RunDirect now
             // lives in that reap.
 
             // --- Reflections/Pathing timing logic ---
+            // The cadence clock accumulates at the top of ApplyInstance (before the
+            // worker-busy skip) so skipped frames still count toward the interval.
+            //
+            // The per-source output drain (UpdateOutputs + ForceUpdate) and reflections
+            // SetInputs staging are SLICED across the frames between cadence ticks instead
+            // of walking every source on the tick frame — with hundreds of sources both
+            // walks on one frame were a multi-millisecond main-thread spike at the cadence
+            // rate. The thread is only kicked once a full input pass is staged (and the
+            // previous run's outputs fully drained), so a run never reads a half-staged
+            // input set; under heavy source counts the effective reflections rate degrades
+            // gracefully instead of spiking.
             bool runReflectionsThisFrame = false;
-            mSimulationUpdateTimeElapsed += Time.deltaTime;
-            bool reflectionsCadenceReady = mSimulationUpdateTimeElapsed >= settings.simulationUpdateInterval;
-            if (reflectionsCadenceReady)
-                mSimulationUpdateTimeElapsed = 0.0f;
-
-            if (reflectionsCadenceReady && mSimulationThread.ThreadState == ThreadState.WaitSleepJoin)
+            if (mSimulationUpdateTimeElapsed >= settings.simulationUpdateInterval)
             {
+                mSimulationUpdateTimeElapsed = 0.0f;
+                mReflKickPending = true;
+            }
+
+            if (!mReflInFlight)
+            {
+                using var reflectionsScope = sMarkerReflections.Auto();
                 if (mSimulationCompleted)
                 {
                     mSimulationCompleted = false;
+                    mReflOutputCursor = 0;
+                    mReflInputCursor = 0;
+                    mReflInputsStaged = false;
+                }
 
-                    for (int i = 0; i < CurrentArraySource; i++)
+                int srcTotal = CurrentArraySource;
+                int slice = ReflectionsSliceBudget(srcTotal, settings.simulationUpdateInterval);
+
+                if (mReflOutputCursor >= 0)
+                {
+                    // Bounded by mReflSnapCount (frozen when the run that produced
+                    // mReflOutBuf was kicked), not the current-frame srcTotal —
+                    // draining is against last run's source list, which may already
+                    // differ in size from this frame's live count.
+                    int end = Mathf.Min(mReflOutputCursor + slice, mReflSnapCount);
+                    for (int i = mReflOutputCursor; i < end; i++)
                     {
-                        SteamAudioSource src = mSources[i];
+                        SteamAudioSource src = mReflSnapSources[i];
                         if (src == null) continue;
 
-                        src.UpdateOutputs(SimulationFlags.Reflections | SimulationFlags.Pathing);
+                        src.ApplyReflectionsOutputs(in mReflOutBuf[i]);
                         src.ForceUpdate();
                     }
+                    mReflOutputCursor = end >= mReflSnapCount ? -1 : end;
                 }
-
-                mSimulator.SetSharedInputs(SimulationFlags.Reflections | SimulationFlags.Pathing, sharedInputs);
-
-                // Reuse the same cached poses we already gathered this frame.
-                // If you want “freshest possible” poses right before reflections, reschedule jobs here.
-                unsafe
+                else if (!mReflInputsStaged)
                 {
-                    if (mSourceGathers.IsCreated && CurrentArraySource > 0)
+                    // Reuse the same cached poses we already gathered this frame.
+                    // If you want “freshest possible” poses right before reflections, reschedule jobs here.
+                    unsafe
                     {
-                        GatheredData* pSrcGathers2 = (GatheredData*)mSourceGathers.GetUnsafeReadOnlyPtr();
-                        for (int i = 0; i < CurrentArraySource; i++)
+                        if (mSourceGathers.IsCreated && srcTotal > 0)
                         {
-                            SteamAudioSource src = mSources[i];
-                            if (src == null) continue;
+                            // Builds only — no iplSourceSetInputs here. The native call
+                            // moves to RunSimulationInternal (mSimulationThread), mirroring
+                            // the direct pipeline: main thread stages a snapshot while the
+                            // worker is proven idle (idle gate around this whole
+                            // block), the worker owns SetInputs -> Run -> GetOutputs.
+                            EnsureReflectionsSnapshotCapacity(srcTotal);
 
-                            GatheredData pos = pSrcGathers2[i];
-                            src.SetInputs(SimulationFlags.Reflections | SimulationFlags.Pathing, pos.origin, pos.ahead, pos.up, pos.right, steamAudioListener);
+                            GatheredData* pSrcGathers2 = (GatheredData*)mSourceGathers.GetUnsafeReadOnlyPtr();
+                            int end = Mathf.Min(mReflInputCursor + slice, srcTotal);
+                            for (int i = mReflInputCursor; i < end; i++)
+                            {
+                                SteamAudioSource src = mSources[i];
+                                if (src == null)
+                                {
+                                    mReflSnapHandles[i] = IntPtr.Zero;
+                                    mReflSnapSources[i] = null;
+                                    continue;
+                                }
+
+                                IntPtr h = src.GetNativeSourceHandle();
+                                GatheredData pos = pSrcGathers2[i];
+                                if (h == IntPtr.Zero || !src.TryBuildInputsInto(SimulationFlags.Reflections | SimulationFlags.Pathing, pos.origin, pos.ahead, pos.up, pos.right, steamAudioListener, ref mReflSnapInputs[i]))
+                                {
+                                    mReflSnapHandles[i] = IntPtr.Zero;
+                                    mReflSnapSources[i] = null;
+                                    continue;
+                                }
+
+                                mReflSnapHandles[i] = h;
+                                mReflSnapSources[i] = src;
+                            }
+                            mReflInputCursor = end;
+                            if (mReflInputCursor >= srcTotal)
+                            {
+                                mReflInputsStaged = true;
+                                mReflSnapCount = srcTotal;
+                            }
                         }
-                    }
-
-                    if (mListenerGathers.IsCreated && CurrentArrayListener > 0)
-                    {
-                        GatheredData* pLisGathers2 = (GatheredData*)mListenerGathers.GetUnsafeReadOnlyPtr();
-                        for (int i = 0; i < CurrentArrayListener; i++)
+                        else
                         {
-                            SteamAudioListener lis = mListeners[i];
-                            if (lis == null) continue;
-
-                            GatheredData pos = pLisGathers2[i];
-                            lis.SetInputs(SimulationFlags.Reflections | SimulationFlags.Pathing, settings, pos.origin, pos.ahead, pos.up, pos.right);
+                            mReflInputsStaged = true;
+                            mReflSnapCount = 0;
                         }
                     }
                 }
 
-                runReflectionsThisFrame = true;
+                if (mReflKickPending && mReflInputsStaged && mReflOutputCursor < 0)
+                {
+                    mSimulator.SetSharedInputs(SimulationFlags.Reflections | SimulationFlags.Pathing, sharedInputs);
+
+                    unsafe
+                    {
+                        if (mListenerGathers.IsCreated && CurrentArrayListener > 0)
+                        {
+                            GatheredData* pLisGathers2 = (GatheredData*)mListenerGathers.GetUnsafeReadOnlyPtr();
+                            for (int i = 0; i < CurrentArrayListener; i++)
+                            {
+                                SteamAudioListener lis = mListeners[i];
+                                if (lis == null) continue;
+
+                                GatheredData pos = pLisGathers2[i];
+                                lis.SetInputs(SimulationFlags.Reflections | SimulationFlags.Pathing, settings, pos.origin, pos.ahead, pos.up, pos.right);
+                            }
+                        }
+                    }
+
+                    mReflKickPending = false;
+                    mReflInputsStaged = false;
+                    mReflInputCursor = 0;
+                    runReflectionsThisFrame = true;
+                }
             }
 
             // Kick the workers only after every SetInputs above is written, so a
             // run never reads inputs the main thread is still mutating. Direct
-            // runs every frame; reflections only on its cadence.
-            mDirectWakeHandle.Set();
+            // runs every frame; reflections only on its cadence. Custom scenes
+            // trace through Unity Physics, which is main-thread only, so both
+            // sims run inline there; the done-signal keeps the reap handshake
+            // identical either way.
+            if (settings.sceneType == SceneType.Custom)
+            {
+                RunDirectOnce();
+                mDirectDoneHandle.Set();
+            }
+            else
+            {
+                mDirectWakeHandle.Set();
+            }
             mDirectInFlight = true;
 
             if (runReflectionsThisFrame)
             {
-                if (SteamAudioSettings.Singleton.sceneType == SceneType.Custom)
+                if (settings.sceneType == SceneType.Custom)
                 {
                     RunSimulationInternal();
                 }
                 else
                 {
+                    mReflInFlight = true;
                     mSimulationThreadWaitHandle.Set();
                 }
             }
@@ -943,13 +1305,69 @@ namespace SteamAudio
                 return convertedPoint;
             }
         }
+
+        // The one genuinely per-frame, purely numeric piece of the direct-pipeline
+        // snapshot build: everything else per source is either a cached config value
+        // (mSourceCoreCache, refreshed only when dirty) or a live Unity-object touch
+        // that can't be parallelized anyway (SteamAudioSource.ResolveLiveFields).
+        // Reads only mSourceGathers (already fenced by the pose-gather job's own
+        // Complete()) and mSourceHandleCache (only ever written on the main thread,
+        // never concurrently with this job — see WriteSourceCore/AddSource/
+        // RemoveSource), so it can run fully off-thread with no managed touches.
+        [BurstCompile]
+        private struct BuildFarDistanceJob : IJobParallelFor
+        {
+            [ReadOnly] public NativeArray<GatheredData> Poses;
+            [ReadOnly] public NativeArray<IntPtr> Handles;
+            public NativeArray<bool> OutFar;
+            public Vector3 ListenerOrigin;
+            public float FarDistanceSq;
+
+            public void Execute(int index)
+            {
+                if (Handles[index] == IntPtr.Zero)
+                {
+                    OutFar[index] = false;
+                    return;
+                }
+
+                Vector3 origin = Poses[index].origin;
+                float dx = origin.x - ListenerOrigin.x;
+                float dy = origin.y - ListenerOrigin.y;
+                float dz = origin.z - ListenerOrigin.z;
+                OutFar[index] = (dx * dx + dy * dy + dz * dz) > FarDistanceSq;
+            }
+        }
         void RunSimulationInternal()
         {
             if (mSimulator == null)
                 return;
 
+            // Owns the whole reflections/pathing native cycle for the staged snapshot:
+            // iplSourceSetInputs -> Run -> iplSourceGetOutputs, same split as
+            // RunDirectSimulation. When called for SceneType.Custom this still runs
+            // synchronously on the main thread (see the call site in ApplyInstance),
+            // same as before — only the mSimulationThread path actually moves this
+            // off the main thread.
+            int n = mReflSnapCount;
+            for (int i = 0; i < n; i++)
+            {
+                IntPtr h = mReflSnapHandles[i];
+                if (h == IntPtr.Zero) continue;
+                API.iplSourceSetInputs(h, SimulationFlags.Reflections | SimulationFlags.Pathing, ref mReflSnapInputs[i]);
+            }
+
             mSimulator.RunReflections();
             mSimulator.RunPathing();
+
+            for (int i = 0; i < n; i++)
+            {
+                IntPtr h = mReflSnapHandles[i];
+                if (h == IntPtr.Zero) continue;
+                SimulationOutputs o = default;
+                API.iplSourceGetOutputs(h, SimulationFlags.Reflections | SimulationFlags.Pathing, ref o);
+                mReflOutBuf[i] = o;
+            }
 
             mSimulationCompleted = true;
         }
@@ -964,6 +1382,39 @@ namespace SteamAudio
                     break;
 
                 RunSimulationInternal();
+                mSimulationDoneHandle.Set();
+            }
+        }
+
+        void RunDirectOnce()
+        {
+            if (mSimulator == null)
+                return;
+
+            if (UseThreadedDirectPipeline)
+            {
+                int n = mSnapCount;
+                for (int i = 0; i < n; i++)
+                {
+                    IntPtr h = mSnapHandles[i];
+                    if (h == IntPtr.Zero) continue;
+                    API.iplSourceSetInputs(h, SimulationFlags.Direct, ref mSnapInputs[i]);
+                }
+
+                mSimulator.RunDirect();
+
+                for (int i = 0; i < n; i++)
+                {
+                    IntPtr h = mSnapHandles[i];
+                    if (h == IntPtr.Zero) continue;
+                    SimulationOutputs o = default;
+                    API.iplSourceGetOutputs(h, SimulationFlags.Direct, ref o);
+                    mDirectOutBuf[i] = o.direct;
+                }
+            }
+            else
+            {
+                mSimulator.RunDirect();
             }
         }
 
@@ -980,34 +1431,7 @@ namespace SteamAudio
                 // so the main thread's reap (WaitOne) can never hang.
                 try
                 {
-                    if (mSimulator != null)
-                    {
-                        if (UseThreadedDirectPipeline)
-                        {
-                            int n = mSnapCount;
-                            for (int i = 0; i < n; i++)
-                            {
-                                IntPtr h = mSnapHandles[i];
-                                if (h == IntPtr.Zero) continue;
-                                API.iplSourceSetInputs(h, SimulationFlags.Direct, ref mSnapInputs[i]);
-                            }
-
-                            mSimulator.RunDirect();
-
-                            for (int i = 0; i < n; i++)
-                            {
-                                IntPtr h = mSnapHandles[i];
-                                if (h == IntPtr.Zero) continue;
-                                SimulationOutputs o = default;
-                                API.iplSourceGetOutputs(h, SimulationFlags.Direct, ref o);
-                                mDirectOutBuf[i] = o.direct;
-                            }
-                        }
-                        else
-                        {
-                            mSimulator.RunDirect();
-                        }
-                    }
+                    RunDirectOnce();
                 }
                 finally
                 {
@@ -1040,6 +1464,7 @@ namespace SteamAudio
                 Singleton.mStopSimulationThread = true;
                 Singleton.mSimulationThreadWaitHandle.Set();
                 Singleton.mSimulationThread.Join();
+                Singleton.mReflInFlight = false;
             }
 
             if (Singleton.mDirectThread != null)
@@ -1052,7 +1477,7 @@ namespace SteamAudio
             }
 
             // Worker joined — free any handles queued for deferred release.
-            Singleton.DrainPendingSourceReleases();
+            Singleton.DrainPendingSourceReleases(true);
 
 #if STEAMAUDIO_ENABLED
             Singleton.DisposeTransformAndPoseBuffers();
@@ -1124,6 +1549,7 @@ namespace SteamAudio
                 Singleton.mStopSimulationThread = true;
                 Singleton.mSimulationThreadWaitHandle.Set();
                 Singleton.mSimulationThread.Join();
+                Singleton.mReflInFlight = false;
             }
 
             if (Singleton.mDirectThread != null)
@@ -1137,8 +1563,9 @@ namespace SteamAudio
 
             // Worker joined — free queued handles and drop the stale snapshot so the
             // next ApplyInstance rebuilds against the fresh simulator/sources.
-            Singleton.DrainPendingSourceReleases();
+            Singleton.DrainPendingSourceReleases(true);
             Singleton.mSnapCount = 0;
+            Singleton.mReflSnapCount = 0;
 
             RemoveAllDynamicObjects(force: true);
             RemoveAllAdditiveScenes();
@@ -1251,6 +1678,8 @@ namespace SteamAudio
             Singleton.mSimulator = new Simulator(Singleton.mContext, simulationSettings);
 
             Singleton.mStopSimulationThread = false;
+            Singleton.mReflInFlight = false;
+            Singleton.mSimulationDoneHandle.Reset();
             Singleton.mSimulationThread = new Thread(Singleton.RunSimulation);
             Singleton.mSimulationThread.Start();
 
@@ -1294,6 +1723,53 @@ namespace SteamAudio
             mSourceCapacity = newCap;
         }
 
+        // Grows the persistent per-source config cache. Unlike EnsureSourceCapacity
+        // above, this PRESERVES existing slot contents across a grow: mSourceCoreCache
+        // is a real cache (refreshed only when a source's RebuildCache actually runs),
+        // not a per-frame scratch buffer like mSourceGathers, so losing a live slot's
+        // contents here would silently zero that source's occlusion/attenuation config
+        // until something happens to dirty it again.
+        private void EnsureSourceCoreCapacity(int required)
+        {
+            if (mSourceCoreCapacity >= required)
+                return;
+
+            int newCap = (mSourceCoreCapacity <= 0) ? 8 : mSourceCoreCapacity * 2;
+            if (newCap < required) newCap = required;
+
+            var newCore = new NativeArray<SimulationInputsCore>(newCap, Allocator.Persistent);
+            var newHandles = new NativeArray<IntPtr>(newCap, Allocator.Persistent);
+            var newFar = new NativeArray<bool>(newCap, Allocator.Persistent);
+
+            if (mSourceCoreCache.IsCreated)
+            {
+                NativeArray<SimulationInputsCore>.Copy(mSourceCoreCache, newCore, mSourceCoreCache.Length);
+                mSourceCoreCache.Dispose();
+            }
+            if (mSourceHandleCache.IsCreated)
+            {
+                NativeArray<IntPtr>.Copy(mSourceHandleCache, newHandles, mSourceHandleCache.Length);
+                mSourceHandleCache.Dispose();
+            }
+            if (mSourceFarCache.IsCreated) mSourceFarCache.Dispose();
+
+            mSourceCoreCache = newCore;
+            mSourceHandleCache = newHandles;
+            mSourceFarCache = newFar;
+            mSourceCoreCapacity = newCap;
+        }
+
+        // Bounds-checked write used by SteamAudioSource.RebuildCache to mirror its
+        // cache into the manager's NativeArray slot. Main-thread only. Safe relative
+        // to the direct-pipeline far-distance job: that job only reads mSourceGathers/
+        // mSourceHandleCache, never mSourceCoreCache, so it never races this write —
+        // see the scheduling order in ApplyInstance.
+        public void WriteSourceCore(int slot, in SimulationInputsCore core)
+        {
+            if (!mSourceCoreCache.IsCreated || slot < 0 || slot >= mSourceCoreCache.Length) return;
+            mSourceCoreCache[slot] = core;
+        }
+
         // Grows the worker snapshot buffers. Only called from the snapshot build in
         // ApplyInstance (worker proven idle by the preceding WaitOne), never from
         // AddSource, so a reallocation can never race the worker reading them.
@@ -1308,20 +1784,70 @@ namespace SteamAudio
             mSnapHandles = new IntPtr[newCap];
             mSnapInputs = new SimulationInputs[newCap];
             mSnapSources = new SteamAudioSource[newCap];
+            mSnapFar = new bool[newCap];
             mDirectOutBuf = new DirectEffectParams[newCap];
             mSnapCount = 0;
+        }
+
+        // Grows the reflections worker snapshot buffers. Only called from the input
+        // staging slice in ApplyInstance, which — like the direct snapshot build —
+        // only runs while mSimulationThread is proven idle (the idle gate
+        // around the whole reflections block), so a reallocation can never race the
+        // worker reading them.
+        private void EnsureReflectionsSnapshotCapacity(int required)
+        {
+            if (mReflSnapHandles != null && mReflSnapHandles.Length >= required)
+                return;
+
+            int newCap = (mReflSnapHandles == null || mReflSnapHandles.Length == 0) ? 8 : mReflSnapHandles.Length * 2;
+            if (newCap < required) newCap = required;
+
+            mReflSnapHandles = new IntPtr[newCap];
+            mReflSnapInputs = new SimulationInputs[newCap];
+            mReflSnapSources = new SteamAudioSource[newCap];
+            mReflOutBuf = new SimulationOutputs[newCap];
         }
 
         // Frees native source handles queued by SteamAudioSource.OnDestroy. Must be
         // called only when the direct worker is idle (top of ApplyInstance after the
         // reap WaitOne, or after the worker thread is joined on shutdown/reinit).
-        private void DrainPendingSourceReleases()
+        private void DrainPendingSourceReleases(bool joined = false)
         {
+            if (sPendingSourceRelease.Count == 0)
+                return;
+
+            if (!joined && (mReflInFlight || mReflInputCursor > 0 || mReflInputsStaged))
+                return;
+
             while (sPendingSourceRelease.Count > 0)
             {
                 Source s = sPendingSourceRelease.Dequeue();
                 if (s != null) s.Release();
             }
+        }
+
+        // Main-thread barrier against the reflections worker. iplSourceAdd/Remove,
+        // iplSimulatorAddProbeBatch/RemoveProbeBatch and iplSourceRelease all mutate or
+        // free state that iplSimulatorRunReflections walks; overlapping them corrupts the
+        // simulator natively. Source churn (avatar swaps, players joining, far-LOD
+        // installs) is rare relative to the 10 Hz reflections cadence, so the worst case
+        // is one cycle of stall on the frame the churn happens.
+        public static void BlockUntilReflectionsIdle()
+        {
+            SteamAudioManager s = Singleton;
+            if (s == null)
+                return;
+
+            s.BlockUntilReflectionsIdleInstance();
+        }
+
+        private void BlockUntilReflectionsIdleInstance()
+        {
+            if (!mReflInFlight || mSimulationDoneHandle == null)
+                return;
+
+            mSimulationDoneHandle.WaitOne();
+            mReflInFlight = false;
         }
 
         // Returns true if the release was queued for a worker-idle point. Returns
@@ -1364,8 +1890,89 @@ namespace SteamAudio
                 mListenerTransforms = new TransformAccessArray(4);
         }
 
+        // Joins the in-flight pose gather. Sources/listeners enable and disable inside the
+        // Schedule→Apply window (avatar swaps, far-LOD installs, world callbacks); mutating a
+        // TransformAccessArray or disposing a pose buffer while GatherPoseJob is running
+        // invalidates the array's hierarchy-sorted cache mid-execute.
+        private void CompletePendingGathers()
+        {
+            combined.Complete();
+            mFarDistanceHandle.Complete();
+        }
+
+        // A source/listener destroyed without its OnDisable running (already-inactive object)
+        // is auto-removed from the TransformAccessArray by Unity while the managed arrays keep
+        // their rows. Rebuild both sides back into index lockstep before scheduling over them.
+        private void RepairTransformArrayDesync()
+        {
+            if (mSourceTransforms.isCreated && mSourceTransforms.length != CurrentArraySource)
+            {
+                int live = 0;
+                for (int i = 0; i < CurrentArraySource; i++)
+                {
+                    SteamAudioSource source = mSources[i];
+                    if (source != null)
+                    {
+                        mSources[live] = source;
+                        // Shift the config cache in lockstep and repoint this source's
+                        // slot to its new (possibly unchanged) index — this is the rare
+                        // path that can reorder every surviving source at once, unlike
+                        // RemoveSource's single swap.
+                        if (mSourceCoreCache.IsCreated)
+                        {
+                            mSourceCoreCache[live] = mSourceCoreCache[i];
+                            mSourceHandleCache[live] = mSourceHandleCache[i];
+                        }
+                        source.SetManagerSlot(live);
+                        live++;
+                    }
+                }
+                for (int i = live; i < CurrentArraySource; i++)
+                {
+                    mSources[i] = null;
+                    if (mSourceHandleCache.IsCreated) mSourceHandleCache[i] = IntPtr.Zero;
+                }
+                CurrentArraySource = live;
+                mSourceSet.Clear();
+                mSourceTransforms.Dispose();
+                mSourceTransforms = new TransformAccessArray(Mathf.Max(8, live));
+                for (int i = 0; i < live; i++)
+                {
+                    mSourceSet.Add(mSources[i]);
+                    mSourceTransforms.Add(mSources[i].transform);
+                }
+            }
+
+            if (mListenerTransforms.isCreated && mListenerTransforms.length != CurrentArrayListener)
+            {
+                int live = 0;
+                for (int i = 0; i < CurrentArrayListener; i++)
+                {
+                    SteamAudioListener listener = mListeners[i];
+                    if (listener != null)
+                    {
+                        mListeners[live] = listener;
+                        live++;
+                    }
+                }
+                for (int i = live; i < CurrentArrayListener; i++)
+                {
+                    mListeners[i] = null;
+                }
+                CurrentArrayListener = live;
+                mListenerTransforms.Dispose();
+                mListenerTransforms = new TransformAccessArray(Mathf.Max(4, live));
+                for (int i = 0; i < live; i++)
+                {
+                    mListenerTransforms.Add(mListeners[i].transform);
+                }
+            }
+        }
+
         private void DisposeTransformAndPoseBuffers()
         {
+            CompletePendingGathers();
+
             if (mSourceTransforms.isCreated) mSourceTransforms.Dispose();
             if (mListenerTransforms.isCreated) mListenerTransforms.Dispose();
 
@@ -1373,8 +1980,21 @@ namespace SteamAudio
 
             if (mListenerGathers.IsCreated) mListenerGathers.Dispose();
 
+            if (mSourceCoreCache.IsCreated) mSourceCoreCache.Dispose();
+            if (mSourceHandleCache.IsCreated) mSourceHandleCache.Dispose();
+            if (mSourceFarCache.IsCreated) mSourceFarCache.Dispose();
+
             mSourceCapacity = 0;
             mListenerCapacity = 0;
+            mSourceCoreCapacity = 0;
+
+            // The registries must empty with the arrays: stale CurrentArray* counts after a
+            // ShutDown would let the next ScheduleInstance dispatch over fresh empty arrays.
+            System.Array.Clear(mSources, 0, mSources.Length);
+            System.Array.Clear(mListeners, 0, mListeners.Length);
+            mSourceSet.Clear();
+            CurrentArraySource = 0;
+            CurrentArrayListener = 0;
         }
         public static void AddSource(SteamAudioSource source)
         {
@@ -1385,6 +2005,7 @@ namespace SteamAudio
             if (!s.mSourceSet.Add(source))
                 return;
 
+            s.CompletePendingGathers();
             s.EnsureTransformArraysCreated();
 
             int count = s.CurrentArraySource;
@@ -1397,6 +2018,15 @@ namespace SteamAudio
 
             // Ensure pose buffers can hold new count
             s.EnsureSourceCapacity(s.CurrentArraySource);
+
+            // Assign this source its stable manager slot and populate it immediately
+            // (native handle already exists by the time AddSource ever runs — see
+            // HeavyInit/OnEnable) so the direct-pipeline job never reads a zeroed slot
+            // for a frame before this source's own dirty cycle would have caught it.
+            s.EnsureSourceCoreCapacity(s.CurrentArraySource);
+            source.SetManagerSlot(count);
+            s.mSourceHandleCache[count] = source.GetNativeSourceHandle();
+            source.PushCurrentCoreToManager(GetSteamAudioListener());
         }
 
         public static void RemoveSource(SteamAudioSource source)
@@ -1408,6 +2038,8 @@ namespace SteamAudio
             if (!s.mSourceSet.Remove(source))
                 return;
 
+            s.CompletePendingGathers();
+
             var arr = s.mSources;
             int count = s.CurrentArraySource;
 
@@ -1416,14 +2048,28 @@ namespace SteamAudio
                 if (arr[i] == source)
                 {
                     int last = count - 1;
+                    SteamAudioSource moved = arr[last];
 
                     // swap-remove in managed array
-                    arr[i] = arr[last];
+                    arr[i] = moved;
                     arr[last] = null;
 
                     // swap-remove in TransformAccessArray (keeps indices aligned)
                     if (s.mSourceTransforms.isCreated)
                         s.mSourceTransforms.RemoveAtSwapBack(i);
+
+                    // Mirror the same swap-remove in the config cache, and repoint the
+                    // moved source's own slot to its new index. moved == source when
+                    // i == last (removing the tail entry) — nothing else to repoint then.
+                    if (s.mSourceCoreCache.IsCreated)
+                    {
+                        s.mSourceCoreCache[i] = s.mSourceCoreCache[last];
+                        s.mSourceHandleCache[i] = s.mSourceHandleCache[last];
+                        s.mSourceHandleCache[last] = IntPtr.Zero;
+                    }
+                    if (moved != null && moved != source)
+                        moved.SetManagerSlot(i);
+                    source.SetManagerSlot(-1);
 
                     s.CurrentArraySource--;
                     return;
@@ -1447,6 +2093,8 @@ namespace SteamAudio
                     return;
             }
 
+            Singleton.CompletePendingGathers();
+
             EnsureCapacity(ref Singleton.mListeners, count + 1);
             Singleton.mListeners[count] = listener;
             Singleton.CurrentArrayListener++;
@@ -1467,6 +2115,8 @@ namespace SteamAudio
             {
                 if (arr[i] == listener)
                 {
+                    Singleton.CompletePendingGathers();
+
                     int last = count - 1;
 
                     arr[i] = arr[last];
@@ -1912,6 +2562,8 @@ namespace SteamAudio
             if (!additive)
             {
                 Singleton.mCurrentScene = CreateScene(context);
+                // New scene identity — the next Apply must SetScene + Commit.
+                Singleton.mSimulatorCommitRequired = true;
             }
         }
 
@@ -2095,48 +2747,73 @@ namespace SteamAudio
             }
         }
 
+        static readonly ClosestHitCallback sClosestHit = ClosestHit;
+        static readonly AnyHitCallback sAnyHit = AnyHit;
+
         [MonoPInvokeCallback(typeof(ClosestHitCallback))]
         public static void ClosestHit(ref Ray ray, float minDistance, float maxDistance, out Hit hit, IntPtr userData)
         {
-            var origin = Common.ConvertVector(ray.origin);
-            var direction = Common.ConvertVector(ray.direction);
-
-            origin += minDistance * direction;
-
-            var layerMask = SteamAudioSettings.Singleton.layerMask;
-
             hit.objectIndex = 0;
             hit.triangleIndex = 0;
             hit.materialIndex = 0;
+            hit.distance = Mathf.Infinity;
+            hit.normal = new Vector3 { x = 0.0f, y = 0.0f, z = 0.0f };
+            hit.material = IntPtr.Zero;
 
-            var numHits = Physics.RaycastNonAlloc(origin, direction, Singleton.mRayHits, maxDistance, layerMask);
-            if (numHits > 0)
+            try
             {
-                hit.distance = Singleton.mRayHits[0].distance;
-                hit.normal = Common.ConvertVector(Singleton.mRayHits[0].normal);
-                hit.material = GetMaterialBufferForTransform(Singleton.mRayHits[0].collider.transform);
+                var origin = Common.ConvertVector(ray.origin);
+                var direction = Common.ConvertVector(ray.direction);
+
+                origin += minDistance * direction;
+
+                var layerMask = SteamAudioSettings.Singleton.layerMask;
+
+                if (Physics.Raycast(origin, direction, out RaycastHit rayHit, maxDistance, layerMask))
+                {
+                    var material = GetMaterialBufferForTransform(rayHit.collider.transform);
+                    hit.distance = rayHit.distance;
+                    hit.normal = Common.ConvertVector(rayHit.normal);
+                    hit.material = material;
+                }
             }
-            else
+            catch (Exception e)
             {
-                hit.distance = Mathf.Infinity;
-                hit.normal = new Vector3 { x = 0.0f, y = 0.0f, z = 0.0f };
-                hit.material = IntPtr.Zero;
+                ReportRayCallbackFailure(e);
             }
         }
 
         [MonoPInvokeCallback(typeof(AnyHitCallback))]
         public static void AnyHit(ref Ray ray, float minDistance, float maxDistance, out byte occluded, IntPtr userData)
         {
-            var origin = Common.ConvertVector(ray.origin);
-            var direction = Common.ConvertVector(ray.direction);
+            occluded = 0;
 
-            origin += minDistance * direction;
+            try
+            {
+                var origin = Common.ConvertVector(ray.origin);
+                var direction = Common.ConvertVector(ray.direction);
 
-            var layerMask = SteamAudioSettings.Singleton.layerMask;
+                origin += minDistance * direction;
 
-            var numHits = Physics.RaycastNonAlloc(origin, direction, Singleton.mRayHits, maxDistance, layerMask);
+                var layerMask = SteamAudioSettings.Singleton.layerMask;
 
-            occluded = (byte)((numHits > 0) ? 1 : 0);
+                occluded = (byte)(Physics.Raycast(origin, direction, maxDistance, layerMask) ? 1 : 0);
+            }
+            catch (Exception e)
+            {
+                ReportRayCallbackFailure(e);
+            }
+        }
+
+        static bool sRayCallbackFailureReported;
+
+        static void ReportRayCallbackFailure(Exception e)
+        {
+            if (sRayCallbackFailureReported)
+                return;
+
+            sRayCallbackFailureReported = true;
+            Debug.LogException(e);
         }
 
         // This method is called as soon as scripts are loaded, which happens whenever play mode is started
@@ -2212,12 +2889,12 @@ namespace SteamAudio
             scene.Release();
         }
 
-        static Scene CreateScene(Context context)
+        public static Scene CreateScene(Context context)
         {
             var sceneType = GetSceneType();
 
             var scene = new Scene(context, sceneType, Singleton.mEmbreeDevice, Singleton.mRadeonRaysDevice,
-                ClosestHit, AnyHit);
+                sClosestHit, sAnyHit);
 
             if (sceneType == SceneType.Custom)
             {
@@ -2267,6 +2944,7 @@ namespace SteamAudio
             {
                 Singleton.mCurrentScene.Release();
                 Singleton.mCurrentScene = null;
+                Singleton.mSimulatorCommitRequired = true;
             }
         }
 
